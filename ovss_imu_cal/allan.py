@@ -80,10 +80,17 @@ def overlapping_allan_deviation(x: np.ndarray, fs: float) -> Tuple[np.ndarray, n
 
 
 @dataclass
-class ImuNoiseFit:
-    """Noise-density + random-walk extracted from an Allan deviation curve."""
-    noise_density: float  # σ_A at τ = 1 s  (short-τ white-noise asymptote)
-    random_walk: float    # σ_A(τ=3 s) * sqrt(3) / sqrt(3600)  — Kalibr convention
+class ImuNoiseEstimate:
+    """Single-point noise-density + random-walk estimates read off an Allan curve.
+
+    These are NOT fits — each value is a single σ_A sample looked up on the
+    computed τ grid. For a capture long enough to show a clean −½-slope
+    white-noise decade and a flat bias-instability floor, a proper log-log
+    linear regression would give tighter numbers; this estimator is a quick
+    shortcut matching the Kalibr convention.
+    """
+    noise_density: float  # σ_A at τ = 1 s (approx white-noise asymptote)
+    random_walk: float    # σ_A(τ=3 s) * sqrt(3) / sqrt(3600) — Kalibr convention
     tau: np.ndarray
     sigma: np.ndarray
 
@@ -94,21 +101,27 @@ class ImuNoiseFit:
         }
 
 
-def fit_noise_density(tau: np.ndarray, sigma: np.ndarray) -> ImuNoiseFit:
-    """Sample σ_A at τ=1 s (white-noise density) and τ=3 s (random-walk proxy).
+# Legacy alias — old name implied a regression that this function never performed.
+ImuNoiseFit = ImuNoiseEstimate
 
-    Uses log-linear interpolation so the sample tau grid doesn't need to hit 1 / 3 exactly.
+
+def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray) -> ImuNoiseEstimate:
+    """Read σ_A at τ=1 s (white-noise density) and τ=3 s (random-walk proxy).
+
+    Log-linear interpolation so the sample tau grid doesn't need to hit 1 / 3
+    exactly. Values outside [tau[0], tau[-1]] silently clamp via numpy.interp;
+    treat results as unreliable if your capture doesn't cover both targets.
     """
     log_tau = np.log(tau)
     log_sigma = np.log(sigma)
-    # Guard against ends
     def _interp(target_tau: float) -> float:
-        lt = np.log(target_tau)
-        if lt <= log_tau[0] or lt >= log_tau[-1]:
-            return float(np.exp(np.interp(lt, log_tau, log_sigma)))
-        return float(np.exp(np.interp(lt, log_tau, log_sigma)))
+        return float(np.exp(np.interp(np.log(target_tau), log_tau, log_sigma)))
 
     n_density = _interp(1.0)
     sigma_3 = _interp(3.0)
     rw = sigma_3 * np.sqrt(3.0) / np.sqrt(3600.0)
-    return ImuNoiseFit(noise_density=n_density, random_walk=rw, tau=tau, sigma=sigma)
+    return ImuNoiseEstimate(noise_density=n_density, random_walk=rw, tau=tau, sigma=sigma)
+
+
+# Legacy alias — this function never performed a regression, name was misleading.
+fit_noise_density = estimate_noise_density

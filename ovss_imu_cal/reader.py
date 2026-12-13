@@ -21,7 +21,7 @@ VERSION = 1
 
 _IMU_STRUCT = struct.Struct("<8d")  # t, wx, wy, wz, ax, ay, az, temperature_c
 _CAMERA_FIXED = struct.Struct("<Iii4dI")  # cam, width, height, fx, fy, cx, cy, nd
-_FRAME_FIXED = struct.Struct("<IdfqIi")  # cam, t, exposure_s, sync_ns, width, height — ends with i not I to match i32
+_FRAME_FIXED = struct.Struct("<Idfqii")  # cam, t, exposure_s, sync_ns, width, height (both i32 per OVSS v1 spec)
 
 
 @dataclass
@@ -58,7 +58,7 @@ def _skip_camera(fp: BinaryIO) -> None:
 
 
 def _skip_frame(fp: BinaryIO) -> None:
-    cam, t, exposure_s, sync_ns, width, height = struct.unpack("<IdfqIi", _read_exact(fp, 32))
+    cam, t, exposure_s, sync_ns, width, height = _FRAME_FIXED.unpack(_read_exact(fp, _FRAME_FIXED.size))
     _read_exact(fp, width * height)  # pixels u8[width*height]
 
 
