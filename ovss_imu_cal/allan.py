@@ -15,10 +15,13 @@ log-log over τ has characteristic slopes:
     slope -1/2 (short τ):  white noise       σ_A = N / sqrt(τ)
     slope   0 (mid τ):     bias instability  σ_A = B * sqrt(2 ln2 / π)
     slope +1/2 (long τ):   random walk       σ_A = K * sqrt(τ / 3)
+    slope +1   (long τ):   rate ramp         σ_A = R * τ / sqrt(2)
 
 N and K are what the estimators want. K is the +1/2 line read at τ = 3 s, not
 the curve itself at 3 s: there the curve is still white noise, and reading it
-returns a multiple of N whatever K is. So the three terms are fitted together.
+returns a multiple of N whatever K is. So the terms are fitted together. The ramp
+is slow drift, mostly temperature. No filter setting takes it, but it has to be in
+the fit: without it, warm-up drift is reported as a random walk.
 
 OpenVINS / Kalibr want the continuous-time noise densities:
 
@@ -34,9 +37,42 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Tuple
+from typing import Sequence, Tuple
 
 import numpy as np
+
+
+def pooled_allan_deviation(segments: Sequence[np.ndarray], fs: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Overlapping Allan deviation of one axis recorded in several pieces.
+
+    Each piece is differenced on its own, so neither the time between pieces nor
+    a change of pose there enters the curve. Averaging times run up to a third of
+    the longest piece. Equal to overlapping_allan_deviation for a single piece.
+    """
+    segments = [np.asarray(x, dtype=np.float64).ravel() for x in segments]
+    n = max((x.size for x in segments), default=0)
+    if n < 32:
+        raise ValueError(f"not enough samples: {n}")
+    m = _cluster_sizes(n)
+    total, count = np.zeros(m.size), np.zeros(m.size)
+    for x in segments:
+        # Allan variance ignores a constant; removing it keeps the sums small.
+        theta = np.concatenate(([0.0], np.cumsum(x - x.mean()))) / fs
+        for i, mi in enumerate(m):
+            if 2 * mi >= x.size:
+                break
+            d = theta[2 * mi :] - 2.0 * theta[mi : x.size + 1 - mi] + theta[: x.size + 1 - 2 * mi]
+            total[i] += float(d @ d)
+            count[i] += d.size
+    taus = m / fs
+    return taus, np.sqrt(total / count / (2.0 * taus * taus))
+
+
+def _cluster_sizes(n: int) -> np.ndarray:
+    """Log-spaced cluster sizes from 1 to n//3, the usual limit for a stable estimate."""
+    m_max = max(2, n // 3)
+    log_count = int(np.floor(np.log2(m_max))) + 1
+    return np.unique(np.round(np.logspace(0, np.log10(m_max), log_count * 3)).astype(np.int64))
 
 
 def overlapping_allan_deviation(x: np.ndarray, fs: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -51,40 +87,10 @@ def overlapping_allan_deviation(x: np.ndarray, fs: float) -> Tuple[np.ndarray, n
     -------
     (tau, sigma) : log-spaced averaging times [s] and Allan deviation at each.
     """
-    x = np.asarray(x, dtype=np.float64).ravel()
-    n = x.size
-    if n < 32:
-        raise ValueError(f"not enough samples: {n}")
-
-    # m = cluster size in samples. Log-spaced from 1 to n//3 (standard upper
-    # bound for stable estimator).
-    m_max = max(2, n // 3)
-    log_count = int(np.floor(np.log2(m_max))) + 1
-    m = np.unique(np.round(np.logspace(0, np.log10(m_max), log_count * 3)).astype(np.int64))
-    m = m[m >= 1]
-
-    # Phase (integrated) sequence: theta[k] = sum_{i<k} x[i] / fs. The classic
-    # identity turns the double-mean difference into a single array lookup:
-    #     avg(x[a:a+m]) = (theta[a+m] - theta[a]) / m.
-    theta = np.concatenate(([0.0], np.cumsum(x))) / fs
-    taus = m / fs
-    sigmas = np.empty_like(taus)
-
-    for i, mi in enumerate(m):
-        two_m = 2 * mi
-        if two_m >= n:
-            sigmas[i] = np.nan
-            continue
-        # Order-2 phase differences over overlapping clusters of size m.
-        d = theta[two_m:] - 2.0 * theta[mi : n + 1 - mi] + theta[: n + 1 - two_m]
-        sigmas[i] = np.sqrt(np.mean(d * d) / (2.0 * taus[i] * taus[i]))
-
-    # Drop invalid (too few clusters) entries
-    good = np.isfinite(sigmas)
-    return taus[good], sigmas[good]
+    return pooled_allan_deviation([x], fs)
 
 
-# Allan variance at averaging time tau is a sum of terms linear in N^2, B^2, K^2.
+# Allan variance at averaging time tau is a sum of terms linear in N^2, B^2, K^2, R^2.
 _BIAS_FLOOR = 2.0 * np.log(2.0) / np.pi
 # Shortest tau fitted: below it the IMU's own low-pass filter bends the curve.
 _MIN_TAU = 0.1
@@ -95,7 +101,7 @@ _MAX_TAU_FRACTION = 1.0 / 9.0
 
 @dataclass
 class ImuNoiseEstimate:
-    """White noise, bias floor and random walk fitted to one Allan curve."""
+    """White noise, bias floor, random walk and drift fitted to one Allan curve."""
 
     noise_density: float  # N
     random_walk: float  # K; an upper bound when random_walk_resolved is False
@@ -103,6 +109,19 @@ class ImuNoiseEstimate:
     bias_instability: float  # B
     tau: np.ndarray
     sigma: np.ndarray
+    rate_ramp: float = 0.0  # R, slow drift [unit/s]
+    misfit: float = 0.0  # largest |ln(curve / fit)| over the fitted range
+    misfit_tau: float = 0.0  # where that is [s]
+
+    def model(self, tau: np.ndarray) -> np.ndarray:
+        """The fitted curve. An unresolved walk is a bound, not part of it."""
+        walk = self.random_walk if self.random_walk_resolved else 0.0
+        return np.sqrt(
+            self.noise_density**2 / tau
+            + self.bias_instability**2 * _BIAS_FLOOR
+            + walk**2 * tau / 3.0
+            + self.rate_ramp**2 * tau**2 / 2.0
+        )
 
     def to_kalibr_dict(self, axis_label: str = "") -> dict:
         return {
@@ -116,7 +135,7 @@ ImuNoiseFit = ImuNoiseEstimate
 
 
 def _nonnegative_fit(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Least squares with every coefficient >= 0 (a has three columns, so try all supports)."""
+    """Least squares with every coefficient >= 0 (a has few columns, so try all supports)."""
     best, best_cost = np.zeros(a.shape[1]), float(b @ b)
     for size in range(1, a.shape[1] + 1):
         for support in combinations(range(a.shape[1]), size):
@@ -134,7 +153,7 @@ def _nonnegative_fit(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float | None = None) -> ImuNoiseEstimate:
-    """Fit sigma_A^2(tau) = N^2/tau + B^2 (2 ln2/pi) + K^2 tau/3.
+    """Fit sigma_A^2(tau) = N^2/tau + B^2 (2 ln2/pi) + K^2 tau/3 + R^2 tau^2/2.
 
     ``duration`` is the capture length [s]; by default it is taken from the
     curve, which overlapping_allan_deviation computes up to a third of it.
@@ -152,7 +171,7 @@ def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float |
         raise ValueError(f"capture too short to fit: {duration:.1f} s")
     t, variance = tau[keep], sigma[keep] ** 2
 
-    terms = np.column_stack([1.0 / t, np.full_like(t, _BIAS_FLOOR), t / 3.0])
+    terms = np.column_stack([1.0 / t, np.full_like(t, _BIAS_FLOOR), t / 3.0, t * t / 2.0])
     # A point's relative scatter goes as 1/sqrt(clusters). Weight by the fitted
     # curve rather than the data: weighting by the data favours points that
     # happen to come out low.
@@ -165,14 +184,19 @@ def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float |
         coefficients = _nonnegative_fit(a / scale, variance * weight) / scale
         expected = np.maximum(terms @ coefficients, 1e-12 * variance.max())
 
-    white, floor, walk = coefficients
+    white, floor, walk, ramp = coefficients
     # Resolved means the walk already dominates at half the longest tau. At the
     # last point alone, scatter in a short capture passes for an upturn.
     half = 0.5 * t[-1]
-    walk_share = walk * half / 3.0 / (white / half + floor * _BIAS_FLOOR + walk * half / 3.0)
+    parts = np.array([white / half, floor * _BIAS_FLOOR, walk * half / 3.0, ramp * half * half / 2.0])
+    walk_share = parts[2] / parts.sum()
     resolved = bool(walk_share > 0.5)
     # The random walk alone can never exceed the whole curve (plus its scatter).
     bound = float(np.sqrt(np.min(3.0 * variance / t * (1.0 + 3.0 / clusters))))
+    log_error = np.abs(0.5 * np.log(variance / expected))
+    # Beyond this the point's own scatter explains a miss.
+    log_error[clusters < 10.0] = 0.0
+    worst = int(np.argmax(log_error))
     return ImuNoiseEstimate(
         noise_density=float(np.sqrt(white)),
         random_walk=float(np.sqrt(walk)) if resolved else bound,
@@ -180,6 +204,9 @@ def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float |
         bias_instability=float(np.sqrt(floor)),
         tau=tau,
         sigma=sigma,
+        rate_ramp=float(np.sqrt(ramp)),
+        misfit=float(log_error[worst]),
+        misfit_tau=float(t[worst]),
     )
 
 
