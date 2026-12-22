@@ -31,11 +31,11 @@ uses [`d455_ovss_producer`](https://github.com/parall3led/openvins-d455-macos):
 ```bash
 # 30 min measures the white noise well. The random walk only shows at long
 # averaging times: plan on 2-3 h to measure it.
-d455_ovss_producer > stationary.ovss   # camera on a tripod, no vibration
+sudo native/bin/d455_ovss_producer --imu-only > stationary.ovss   # no vibration
 ```
 
-The capture should be IMU-only strictly optional — any `C` or `F` records in
-the stream are skipped, so a mixed stream also works.
+`--imu-only` keeps the file small. Any `C` or `F` records in the stream are
+skipped, so a capture with images also works.
 
 ## Use
 
