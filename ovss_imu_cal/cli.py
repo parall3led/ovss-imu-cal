@@ -8,7 +8,9 @@ accel), fits noise density + random walk, and emits a Kalibr-shaped YAML
 block that can be pasted into `kalibr_imu_chain.yaml`.
 
 Expects a stationary IMU capture (camera on a tripod, no vibration). 30 min
-is the usual minimum; longer helps at the bias-instability floor.
+is the usual minimum. The random walk only shows at long averaging times, so
+2-3 hours is what it usually takes to measure it; a shorter capture gets an
+upper bound, marked as one.
 """
 from __future__ import annotations
 
@@ -38,7 +40,7 @@ def _estimate_rate(times: np.ndarray) -> float:
 
 def _axis_fit(data: np.ndarray, fs: float):
     tau, sigma = overlapping_allan_deviation(data, fs)
-    return fit_noise_density(tau, sigma)
+    return fit_noise_density(tau, sigma, len(data) / fs)
 
 
 def _emit_yaml(gyro_fits, accel_fits) -> str:
@@ -50,14 +52,17 @@ def _emit_yaml(gyro_fits, accel_fits) -> str:
     gyro_rw = max(gx.random_walk, gy.random_walk, gz.random_walk)
     accel_nd = max(ax.noise_density, ay.noise_density, az.noise_density)
     accel_rw = max(ax.random_walk, ay.random_walk, az.random_walk)
+    bound = "  UPPER BOUND, capture too short to measure it"
+    gyro_note = "" if all(f.random_walk_resolved for f in gyro_fits) else bound
+    accel_note = "" if all(f.random_walk_resolved for f in accel_fits) else bound
     lines = [
         "# IMU noise densities identified from an Allan-deviation fit on a stationary capture.",
         "# These replace Kalibr's generic BMI085 defaults with values for THIS unit.",
         "",
         f"accelerometer_noise_density: {accel_nd:.6e}  # [m/s^2/sqrt(Hz)]",
-        f"accelerometer_random_walk:   {accel_rw:.6e}  # [m/s^3/sqrt(Hz)]",
+        f"accelerometer_random_walk:   {accel_rw:.6e}  # [m/s^3/sqrt(Hz)]{accel_note}",
         f"gyroscope_noise_density:     {gyro_nd:.6e}  # [rad/s/sqrt(Hz)]",
-        f"gyroscope_random_walk:       {gyro_rw:.6e}  # [rad/s^2/sqrt(Hz)]",
+        f"gyroscope_random_walk:       {gyro_rw:.6e}  # [rad/s^2/sqrt(Hz)]{gyro_note}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -123,6 +128,14 @@ def main(argv: list[str] | None = None) -> int:
 
     gyro_fits = [_axis_fit(arr[:, 1 + i], fs) for i in range(3)]
     accel_fits = [_axis_fit(arr[:, 4 + i], fs) for i in range(3)]
+
+    for name, fits in (("gyro", gyro_fits), ("accel", accel_fits)):
+        short = [axis for axis, fit in zip("xyz", fits) if not fit.random_walk_resolved]
+        if short:
+            print(
+                f"{name} random walk not visible on {', '.join(short)}: reporting an upper bound; record for longer",
+                file=sys.stderr,
+            )
 
     yaml = _emit_yaml(gyro_fits, accel_fits)
     if args.output:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 
 import numpy as np
+import pytest
 
 from ovss_imu_cal.allan import fit_noise_density, overlapping_allan_deviation
 from ovss_imu_cal.reader import read_imu_samples
@@ -36,9 +37,62 @@ def test_white_noise_slope_and_density() -> None:
     )
 
 
-def test_reader_rejects_bad_magic() -> None:
-    import pytest
+def imu_axis(seed: int, density: float, walk: float, seconds: float, fs: float = 200.0) -> np.ndarray:
+    """White noise of a known density plus a bias that random-walks at a known rate."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * fs)
+    bias = np.cumsum(rng.standard_normal(n)) * walk / np.sqrt(fs)
+    return rng.standard_normal(n) * density * np.sqrt(fs) + bias
 
+
+@pytest.mark.parametrize("walk", [1e-5, 4e-5])
+def test_random_walk_is_recovered(walk: float) -> None:
+    # Two walks, one white noise: the answer has to follow the walk, not the noise.
+    fits = []
+    for seed in range(4):
+        x = imu_axis(seed, 2e-4, walk, 7200.0)
+        fits.append(fit_noise_density(*overlapping_allan_deviation(x, 200.0), duration=7200.0))
+    assert all(f.random_walk_resolved for f in fits)
+    assert np.median([f.random_walk for f in fits]) == pytest.approx(walk, rel=0.25)
+    assert np.median([f.noise_density for f in fits]) == pytest.approx(2e-4, rel=0.05)
+
+
+def test_unseen_random_walk_is_reported_as_a_bound() -> None:
+    # 5 minutes cannot show a 1e-5 walk under 2e-4 of white noise.
+    x = imu_axis(3, 2e-4, 1e-5, 300.0)
+    fit = fit_noise_density(*overlapping_allan_deviation(x, 200.0), duration=300.0)
+    assert not fit.random_walk_resolved
+    assert fit.random_walk > 1e-5
+
+
+def test_exact_curve() -> None:
+    tau = np.logspace(-2, 3, 60)
+    n, b, k = 2e-3, 1e-4, 4e-5
+    sigma = np.sqrt(n**2 / tau + b**2 * 2 * np.log(2) / np.pi + k**2 * tau / 3)
+    fit = fit_noise_density(tau, sigma, duration=9000.0)
+    assert fit.noise_density == pytest.approx(n, rel=1e-6)
+    assert fit.bias_instability == pytest.approx(b, rel=1e-3)
+    assert fit.random_walk == pytest.approx(k, rel=1e-6)
+
+
+def test_cli_marks_a_bound(tmp_path) -> None:
+    import struct
+
+    from ovss_imu_cal.cli import main
+
+    axes = np.column_stack([imu_axis(i, 2e-4 if i < 3 else 2e-3, 1e-6, 120.0) for i in range(6)])
+    capture, out = tmp_path / "still.ovss", tmp_path / "imu.yaml"
+    with capture.open("wb") as fp:
+        fp.write(b"OVSS" + struct.pack("<I", 1))
+        for i, row in enumerate(axes):
+            fp.write(b"I" + struct.pack("<8d", i / 200.0, *row, float("nan")))
+        fp.write(b"E")
+    assert main([str(capture), "--output", str(out)]) == 0
+    walks = [line for line in out.read_text().splitlines() if "random_walk" in line]
+    assert len(walks) == 2 and all("UPPER BOUND" in line for line in walks)
+
+
+def test_reader_rejects_bad_magic() -> None:
     with pytest.raises(ValueError, match="not an OVSS stream"):
         list(read_imu_samples(io.BytesIO(b"XXXX\x01\x00\x00\x00")))
 
