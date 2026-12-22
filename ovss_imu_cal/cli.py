@@ -1,11 +1,11 @@
 """CLI: compute IMU noise densities from an OVSS v1 capture.
 
-    ovss-imu-cal input.ovss [--output cal.yaml] [--plot plot.png]
+    ovss-imu-cal input.ovss [--for filter] [--reference d455] [--output cal.yaml]
 
-Reads every 'I' record, estimates the sample rate from inter-arrival times,
-computes the overlapping Allan deviation for each of 6 channels (3 gyro + 3
-accel), fits noise density + random walk, and emits a Kalibr-shaped YAML
-block that can be pasted into `kalibr_imu_chain.yaml`.
+Reads every 'I' record, leaves out gaps and disturbances, computes the
+overlapping Allan deviation for each of 6 channels (3 gyro + 3 accel), fits noise
+density + random walk, and emits the four Kalibr noise values, alone or written
+into an existing `kalibr_imu_chain.yaml` (--chain).
 
 Expects a stationary IMU capture (camera on a tripod, no vibration). 30 min
 is the usual minimum. The random walk only shows at long averaging times, so
@@ -15,139 +15,226 @@ upper bound, marked as one.
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import List
+from typing import Dict, List
 
 import numpy as np
 
-from .allan import fit_noise_density, overlapping_allan_deviation
-from .reader import ImuSample, read_imu_samples
+from .allan import ImuNoiseEstimate, estimate_noise_density, pooled_allan_deviation
+from .reader import read_imu_array
+from .reference import FILTER_WALK, FILTER_WHITE, KEYS, REFERENCES, filter_factor
+from .still import StillCapture, still_pieces
+
+UNITS = {
+    "accelerometer_noise_density": "m/s^2/sqrt(Hz)",
+    "accelerometer_random_walk": "m/s^3/sqrt(Hz)",
+    "gyroscope_noise_density": "rad/s/sqrt(Hz)",
+    "gyroscope_random_walk": "rad/s^2/sqrt(Hz)",
+}
+BOUND = "UPPER BOUND, capture too short to measure it"
+# A curve this far (natural log) from its fit has something in it that is not IMU noise.
+MISFIT_LIMIT = 0.25
+# Units differ; three times the reference is more than that.
+REFERENCE_RATIO = 3.0
 
 
-def _collect(path: Path) -> List[ImuSample]:
-    with path.open("rb") as fp:
-        return list(read_imu_samples(fp))
+@dataclass
+class Value:
+    value: float
+    bound: bool = False
+    note: str = ""
 
 
-def _estimate_rate(times: np.ndarray) -> float:
-    dt = np.diff(times)
-    # Trim 1% tails to reject stream hiccups / dropped batches.
-    lo, hi = np.quantile(dt, [0.01, 0.99])
-    dt = dt[(dt >= lo) & (dt <= hi)]
-    return 1.0 / float(np.median(dt))
+def _say(text: str) -> None:
+    print(text, file=sys.stderr)
 
 
-def _axis_fit(data: np.ndarray, fs: float):
-    tau, sigma = overlapping_allan_deviation(data, fs)
-    return fit_noise_density(tau, sigma, len(data) / fs)
+def _fit_axes(capture: StillCapture) -> List[ImuNoiseEstimate]:
+    fits = []
+    for axis in range(6):
+        tau, sigma = pooled_allan_deviation([p[:, axis] for p in capture.pieces], capture.fs)
+        fits.append(estimate_noise_density(tau, sigma, capture.longest))
+    return fits
 
 
-def _emit_yaml(gyro_fits, accel_fits) -> str:
-    gx, gy, gz = gyro_fits
-    ax, ay, az = accel_fits
-    # Kalibr convention: scalar density per IMU, taken as the max across axes
-    # (the conservative worst-case estimate).
-    gyro_nd = max(gx.noise_density, gy.noise_density, gz.noise_density)
-    gyro_rw = max(gx.random_walk, gy.random_walk, gz.random_walk)
-    accel_nd = max(ax.noise_density, ay.noise_density, az.noise_density)
-    accel_rw = max(ax.random_walk, ay.random_walk, az.random_walk)
-    bound = "  UPPER BOUND, capture too short to measure it"
-    gyro_note = "" if all(f.random_walk_resolved for f in gyro_fits) else bound
-    accel_note = "" if all(f.random_walk_resolved for f in accel_fits) else bound
-    lines = [
-        "# IMU noise densities identified from an Allan-deviation fit on a stationary capture.",
-        "# These replace Kalibr's generic BMI085 defaults with values for THIS unit.",
-        "",
-        f"accelerometer_noise_density: {accel_nd:.6e}  # [m/s^2/sqrt(Hz)]",
-        f"accelerometer_random_walk:   {accel_rw:.6e}  # [m/s^3/sqrt(Hz)]{accel_note}",
-        f"gyroscope_noise_density:     {gyro_nd:.6e}  # [rad/s/sqrt(Hz)]",
-        f"gyroscope_random_walk:       {gyro_rw:.6e}  # [rad/s^2/sqrt(Hz)]{gyro_note}",
-    ]
+def _worst_axis(fits: List[ImuNoiseEstimate]) -> Dict[str, Value]:
+    """Kalibr takes one value per sensor: the largest of its three axes."""
+    values = {}
+    for name, axes in (("accelerometer", fits[3:]), ("gyroscope", fits[:3])):
+        values[f"{name}_noise_density"] = Value(max(f.noise_density for f in axes))
+        # The largest measured walk stands if no other axis could exceed it.
+        worst = max(axes, key=lambda f: f.random_walk)
+        bound = not worst.random_walk_resolved
+        values[f"{name}_random_walk"] = Value(worst.random_walk, bound, BOUND if bound else "")
+    return values
+
+
+def _report_axes(fits: List[ImuNoiseEstimate]) -> None:
+    for name, axes in (("gyro", fits[:3]), ("accel", fits[3:])):
+        for axis, f in zip("xyz", axes):
+            walk = f"{'' if f.random_walk_resolved else '<'}{f.random_walk:.2e}"
+            _say(f"  {name} {axis}: noise {f.noise_density:.2e}  random walk {walk}  drift {f.rate_ramp * 3600:.1e}/h")
+            if f.misfit > MISFIT_LIMIT:
+                cause = "vibration or a periodic source" if f.misfit_tau < 30 else "temperature changes"
+                _say(
+                    f"  warning: {name} {axis} is {100 * np.expm1(f.misfit):.0f}% off the noise model at "
+                    f"tau = {f.misfit_tau:.2g} s; look for {cause} (--plot)"
+                )
+        short = [axis for axis, f in zip("xyz", axes) if not f.random_walk_resolved]
+        if short:
+            _say(f"  {name} random walk not visible on {', '.join(short)}: upper bound only; record for longer")
+
+
+def _use_reference(values: Dict[str, Value], name: str) -> None:
+    """Compare with a known unit, and let it stand in for a walk this capture only bounds."""
+    for key, known in REFERENCES[name].items():
+        v = values[key]
+        ratio = v.value / known
+        if v.bound:
+            if ratio >= 1.0:
+                v.value, v.bound = known, False
+                v.note = f"{name} reference; this capture only shows it is below {ratio * known:.1e}"
+            continue
+        _say(f"  {key}: {ratio:.2f} x the {name} reference")
+        if not 1.0 / REFERENCE_RATIO < ratio < REFERENCE_RATIO:
+            _say(f"  warning: {key} is far from a normal {name}; check the units, the mount and the capture")
+
+
+def _emit_yaml(values: Dict[str, Value], purpose: str) -> str:
+    lines = ["# IMU noise densities identified from an Allan-deviation fit on a stationary capture."]
+    if purpose == "filter":
+        lines.append(f"# For a filter: white noise x{FILTER_WHITE:g}, random walk x{FILTER_WALK:g} over the measurement.")
+    else:
+        lines.append("# As measured: for Kalibr or ov_zcalib. A filter wants them inflated (--for filter).")
+    lines.append("")
+    for key in KEYS:
+        v = values[key]
+        note = f"  {v.note}" if v.note else ""
+        lines.append(f"{key + ':':<29}{v.value:.6e}  # [{UNITS[key]}]{note}")
     return "\n".join(lines) + "\n"
 
 
-def _write_plot(path: Path, gyro_fits, accel_fits, gyro_rate: float, accel_rate: float) -> None:
+def _fill_chain(text: str, values: Dict[str, Value], purpose: str) -> str:
+    """Replace the four noise values in a kalibr_imu_chain.yaml and leave the rest alone."""
+    what = "for a filter" if purpose == "filter" else "as measured"
+    for key in KEYS:
+        v = values[key]
+        note = f"; {v.note}" if v.note else ""
+        text, n = re.subn(
+            rf"(?m)^([ \t]*){key}:.*$",
+            lambda m: f"{m.group(1)}{key}: {v.value:.6e}  # ovss-imu-cal, {what}{note}",
+            text,
+        )
+        if n != 1:
+            raise ValueError(f"expected one {key} in the chain, found {n}")
+    return text
+
+
+def _write_plot(path: Path, fits: List[ImuNoiseEstimate], fs: float) -> None:
     try:
         import matplotlib
 
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
     except ImportError:
-        print(f"matplotlib not installed; skipping plot at {path}", file=sys.stderr)
+        _say(f"matplotlib not installed; skipping plot at {path}")
         return
 
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 4))
-    labels = ("x", "y", "z")
-    colors = ("tab:red", "tab:green", "tab:blue")
-
-    for fit, lbl, c in zip(gyro_fits, labels, colors):
-        a1.loglog(fit.tau, fit.sigma, color=c, label=f"ω{lbl}")
-    a1.set_title(f"Gyro Allan deviation ({gyro_rate:.1f} Hz)")
-    a1.set_xlabel("τ [s]")
-    a1.set_ylabel("σ_A [rad/s]")
-    a1.grid(True, which="both", ls=":", alpha=0.5)
-    a1.legend()
-
-    for fit, lbl, c in zip(accel_fits, labels, colors):
-        a2.loglog(fit.tau, fit.sigma, color=c, label=f"a{lbl}")
-    a2.set_title(f"Accel Allan deviation ({accel_rate:.1f} Hz)")
-    a2.set_xlabel("τ [s]")
-    a2.set_ylabel("σ_A [m/s²]")
-    a2.grid(True, which="both", ls=":", alpha=0.5)
-    a2.legend()
-
+    fig, panels = plt.subplots(1, 2, figsize=(10, 4))
+    groups = (("Gyro", "ω", "rad/s", fits[:3]), ("Accel", "a", "m/s²", fits[3:]))
+    for ax, (title, symbol, unit, axes) in zip(panels, groups):
+        for f, label, color in zip(axes, "xyz", ("tab:red", "tab:green", "tab:blue")):
+            ax.loglog(f.tau, f.sigma, color=color, label=f"{symbol}{label}")
+            ax.loglog(f.tau, f.model(f.tau), color=color, ls="--", lw=0.8)
+        ax.set_title(f"{title} Allan deviation ({fs:.1f} Hz; dashed: fit)")
+        ax.set_xlabel("τ [s]")
+        ax.set_ylabel(f"σ_A [{unit}]")
+        ax.grid(True, which="both", ls=":", alpha=0.5)
+        ax.legend()
     fig.tight_layout()
     fig.savefig(path, dpi=140)
+    plt.close(fig)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Allan-deviation IMU noise identification from an OVSS v1 capture.")
     ap.add_argument("input", type=Path, help="OVSS v1 capture (stationary IMU).")
-    ap.add_argument("--output", type=Path, default=None, help="Write Kalibr-format YAML block here.")
+    ap.add_argument("--output", type=Path, default=None, help="Write the YAML here instead of stdout.")
+    ap.add_argument(
+        "--for",
+        dest="purpose",
+        choices=("calibration", "filter"),
+        default="calibration",
+        help="calibration: as measured (default). filter: inflated x2 / x10, as OpenVINS configs are.",
+    )
+    ap.add_argument(
+        "--reference",
+        choices=sorted(REFERENCES),
+        default=None,
+        help="Compare with a known unit, and use its random walk where this capture only bounds it.",
+    )
+    ap.add_argument("--chain", type=Path, default=None, help="kalibr_imu_chain.yaml to copy with the new values in it.")
     ap.add_argument("--plot", type=Path, default=None, help="Write a log-log Allan-deviation plot here.")
-    ap.add_argument("--min-seconds", type=float, default=60.0, help="Minimum capture duration to accept.")
+    ap.add_argument("--no-still-check", action="store_true", help="Accept an IMU noisier than a D455 at rest.")
+    ap.add_argument("--min-seconds", type=float, default=60.0, help="Shortest still stretch to accept.")
     args = ap.parse_args(argv)
 
-    samples = _collect(args.input)
-    if not samples:
-        print(f"no IMU records in {args.input}", file=sys.stderr)
+    with args.input.open("rb") as fp:
+        imu = read_imu_array(fp)
+    if not len(imu):
+        _say(f"no IMU records in {args.input}")
         return 2
-
-    arr = np.array(
-        [(s.t, s.wx, s.wy, s.wz, s.ax, s.ay, s.az) for s in samples], dtype=np.float64
-    )
-    t = arr[:, 0]
-    duration = float(t[-1] - t[0])
-    if duration < args.min_seconds:
-        print(f"capture is {duration:.1f}s — need ≥ {args.min_seconds:.1f}s for a usable fit", file=sys.stderr)
+    try:
+        capture = still_pieces(imu, absolute_limits=not args.no_still_check)
+    except ValueError as error:
+        _say(f"{args.input}: {error}")
+        return 3
+    _say(f"{len(imu)} samples, {capture.recorded:.1f}s, rate {capture.fs:.2f} Hz")
+    if capture.gaps:
+        _say(f"  {capture.gaps} gap(s), {capture.missing:.1f}s missing")
+    if capture.moving and not args.no_still_check:
+        _say(
+            f"too noisy for a D455 at rest: typically {capture.gyro_std:.3g} rad/s, {capture.accel_std:.3g} m/s^2 over "
+            f"half a second. Record it on a solid surface, untouched; for a noisier IMU, add --no-still-check"
+        )
+        return 3
+    if capture.bumps:
+        _say(f"  {capture.bumps} disturbance(s) left out")
+    if capture.gaps or capture.bumps:
+        _say(f"  using {capture.used:.1f}s in {len(capture.pieces)} piece(s), longest {capture.longest:.1f}s")
+    if capture.longest < args.min_seconds:
+        _say(f"longest still stretch is {capture.longest:.1f}s — need ≥ {args.min_seconds:.1f}s for a usable fit")
         return 3
 
-    fs = _estimate_rate(t)
-    print(f"{len(samples)} samples, {duration:.1f}s, estimated rate {fs:.2f} Hz", file=sys.stderr)
+    fits = _fit_axes(capture)
+    _report_axes(fits)
+    values = _worst_axis(fits)
+    if args.reference:
+        _use_reference(values, args.reference)
+    if args.purpose == "filter":
+        for key, v in values.items():
+            v.value *= filter_factor(key)
 
-    gyro_fits = [_axis_fit(arr[:, 1 + i], fs) for i in range(3)]
-    accel_fits = [_axis_fit(arr[:, 4 + i], fs) for i in range(3)]
-
-    for name, fits in (("gyro", gyro_fits), ("accel", accel_fits)):
-        short = [axis for axis, fit in zip("xyz", fits) if not fit.random_walk_resolved]
-        if short:
-            print(
-                f"{name} random walk not visible on {', '.join(short)}: reporting an upper bound; record for longer",
-                file=sys.stderr,
-            )
-
-    yaml = _emit_yaml(gyro_fits, accel_fits)
+    if args.chain:
+        try:
+            yaml = _fill_chain(args.chain.read_text(), values, args.purpose)
+        except ValueError as error:
+            _say(f"{args.chain}: {error}")
+            return 4
+    else:
+        yaml = _emit_yaml(values, args.purpose)
     if args.output:
         args.output.write_text(yaml)
-        print(f"wrote {args.output}", file=sys.stderr)
+        _say(f"wrote {args.output}")
     else:
         sys.stdout.write(yaml)
 
     if args.plot:
-        _write_plot(args.plot, gyro_fits, accel_fits, fs, fs)
-        print(f"wrote {args.plot}", file=sys.stderr)
-
+        _write_plot(args.plot, fits, capture.fs)
+        _say(f"wrote {args.plot}")
     return 0
 
 
