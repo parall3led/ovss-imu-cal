@@ -2,7 +2,8 @@
 
 An Allan curve assumes even samples from an IMU that nobody touched. Hours of USB
 capture rarely are: samples drop, a merged gyro + accelerometer stream can be
-unevenly spaced, somebody walks past or bumps the tripod.
+unevenly spaced, somebody walks past or bumps the tripod. And a camera that was
+just plugged in warms up, which drags its biases along for most of an hour.
 """
 from __future__ import annotations
 
@@ -26,6 +27,12 @@ SETTLE = 2.0
 MAX_GAP = 0.1
 # Shorter pieces add little to the curve.
 MIN_PIECE = 30.0
+# Warm-up is looked for in the first half of a capture, cut into this many blocks,
+# if there is at least this much of it [s].
+WARMUP_BLOCKS = 36
+WARMUP_MIN_CAPTURE = 600.0
+# A bias step this many times the second half's typical step is not noise.
+WARMUP_FACTOR = 4.5
 
 
 @dataclass
@@ -38,6 +45,8 @@ class StillCapture:
     bumps: int  # separate disturbances left out
     gyro_std: float  # of the typical half second, three axes combined [rad/s]
     accel_std: float  # [m/s^2]
+    starts: List[float]  # when each piece begins, from the start of the capture [s]
+    warmup: float = 0.0  # left out at the start while the biases settled [s]
 
     @property
     def moving(self) -> bool:
@@ -77,6 +86,56 @@ def _window_std(t: np.ndarray, x: np.ndarray, edges: np.ndarray) -> np.ndarray:
     s1 = np.add.reduceat(x, starts, axis=0)
     s2 = np.add.reduceat(x * x, starts, axis=0)
     return np.sqrt(np.maximum((s2 - s1 * s1 / n[:, None]).sum(axis=1), 0.0) / np.maximum(n - 1, 1))
+
+
+def _warmup_end(pieces: List[np.ndarray], starts: List[float], fs: float, recorded: float) -> float:
+    """When the biases stop settling, in seconds from the start; 0 if they never were.
+
+    White noise, bias instability and random walk all change a bias by as much early
+    in a capture as late. Warming up does not: it is fast at first and dies out. So
+    the second half says how much block averages normally change, and changes far
+    beyond that in the first half are warm-up. A large random walk does not trip it.
+    """
+    if recorded < WARMUP_MIN_CAPTURE:
+        return 0.0
+    block = recorded / WARMUP_BLOCKS
+    n = int(block * fs)
+    settling = []
+    # Single steps catch fast settling, steps across three blocks its slow tail.
+    for span in (1, 3):
+        steps, when = [], []
+        for piece, start in zip(pieces, starts):
+            count = len(piece) // n
+            if count <= span:
+                continue
+            level = piece[: count * n].reshape(count, n, -1).mean(axis=1)
+            steps.append(level[span:] - level[:-span])
+            when.append(start + block * np.arange(span, count))  # where the later block begins
+        if not steps:
+            continue
+        step, at = np.concatenate(steps), np.concatenate(when)
+        late = at - span * block >= 0.5 * recorded
+        if np.count_nonzero(late) < 6:
+            continue
+        typical = np.sqrt(np.mean(step[late] ** 2, axis=0))
+        settling.extend(at[~late & np.any(np.abs(step) > WARMUP_FACTOR * typical, axis=1)])
+    # Settling starts with the capture and fades. An odd step later on is not it.
+    end = 0.0
+    for t in sorted(settling):
+        if t > end + 4.5 * block:
+            break
+        end = float(t)
+    return min(end, 0.5 * recorded)
+
+
+def _drop_before(pieces: List[np.ndarray], starts: List[float], fs: float, begin: float):
+    kept, kept_starts = [], []
+    for piece, start in zip(pieces, starts):
+        skip = max(0, int(np.ceil((begin - start) * fs)))
+        if (len(piece) - skip) / fs >= MIN_PIECE:
+            kept.append(piece[skip:])
+            kept_starts.append(start + skip / fs)
+    return kept, kept_starts
 
 
 def still_pieces(imu: np.ndarray, absolute_limits: bool = True) -> StillCapture:
@@ -121,7 +180,7 @@ def still_pieces(imu: np.ndarray, absolute_limits: bool = True) -> StillCapture:
     if absolute_limits:
         gyro_limit, accel_limit = min(STILL_MAX_GYRO_STD, gyro_limit), min(STILL_MAX_ACCEL_STD, accel_limit)
 
-    pieces, bumps = [], 0
+    pieces, starts, bumps = [], [], 0
     for index, stamps, gyro, accel in windows:
         run = runs[index]
         bad = np.flatnonzero((gyro > gyro_limit) | (accel > accel_limit))
@@ -143,10 +202,17 @@ def still_pieces(imu: np.ndarray, absolute_limits: bool = True) -> StillCapture:
             a, b = run[0] + np.searchsorted(t[run], [start, stop], side="left")
             b = min(b + 1, run[-1] + 1)
             pieces.append(_resample(t[a:b], x[a:b], fs))
+            starts.append(float(t[a] - t[0]))
+    recorded = float(t[-1] - t[0])
+    warmup = _warmup_end(pieces, starts, fs, recorded)
+    if warmup > 0.0:
+        pieces, starts = _drop_before(pieces, starts, fs, warmup)
     return StillCapture(
         fs=fs,
         pieces=pieces,
-        recorded=float(t[-1] - t[0]),
+        starts=starts,
+        warmup=warmup,
+        recorded=recorded,
         gaps=int(np.count_nonzero(hole)),
         missing=float(dt[hole].sum()),
         bumps=bumps,

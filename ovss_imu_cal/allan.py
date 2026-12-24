@@ -152,6 +152,15 @@ def _nonnegative_fit(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return best
 
 
+def _low_scatter(clusters: np.ndarray) -> np.ndarray:
+    """How low, as a fraction of the truth, an Allan variance from this many clusters can fall.
+
+    The 1 % point of chi-square over its degrees of freedom (Wilson-Hilferty).
+    """
+    spread = 2.0 / (9.0 * np.maximum(clusters - 1.0, 1.0))
+    return np.maximum(1.0 - spread - 2.326 * np.sqrt(spread), 0.05) ** 3
+
+
 def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float | None = None) -> ImuNoiseEstimate:
     """Fit sigma_A^2(tau) = N^2/tau + B^2 (2 ln2/pi) + K^2 tau/3 + R^2 tau^2/2.
 
@@ -185,14 +194,13 @@ def estimate_noise_density(tau: np.ndarray, sigma: np.ndarray, duration: float |
         expected = np.maximum(terms @ coefficients, 1e-12 * variance.max())
 
     white, floor, walk, ramp = coefficients
-    # Resolved means the walk already dominates at half the longest tau. At the
-    # last point alone, scatter in a short capture passes for an upturn.
-    half = 0.5 * t[-1]
-    parts = np.array([white / half, floor * _BIAS_FLOOR, walk * half / 3.0, ramp * half * half / 2.0])
-    walk_share = parts[2] / parts.sum()
-    resolved = bool(walk_share > 0.5)
-    # The random walk alone can never exceed the whole curve (plus its scatter).
-    bound = float(np.sqrt(np.min(3.0 * variance / t * (1.0 + 3.0 / clusters))))
+    # Resolved means the walk is more than half of the curve somewhere, no later
+    # than half the longest tau. At the last point alone, scatter in a short capture
+    # passes for an upturn; past the walk, drift may take over again.
+    early = t <= 0.5 * t[-1]
+    resolved = bool(np.any((walk * t / 3.0 > 0.5 * expected)[early]))
+    # The random walk alone can never exceed the whole curve.
+    bound = float(np.sqrt(np.min(3.0 * variance / t / _low_scatter(duration / t))))
     log_error = np.abs(0.5 * np.log(variance / expected))
     # Beyond this the point's own scatter explains a miss.
     log_error[clusters < 10.0] = 0.0

@@ -29,14 +29,25 @@ Any producer that writes OVSS v1 'I' records works. The reference workflow
 uses [`d455_ovss_producer`](https://github.com/parall3led/openvins-d455-macos):
 
 ```bash
-# 30 min measures the white noise well. The random walk only shows at long
-# averaging times: plan on 2-3 h to measure it.
-sudo native/bin/d455_ovss_producer --imu-only > still.ovss   # Ctrl-C to stop
+# 3 hours, then it stops by itself. Ctrl-C any time also works.
+sudo native/bin/d455_ovss_producer --imu-only --seconds 10800 > still.ovss
 ```
 
-Put the camera on something solid and let it warm up for 20 minutes first. A bump
-or a dropped USB packet does not spoil the capture (see below), but the random
-walk is measured on the longest undisturbed stretch.
+Put the camera on something solid, start it and leave it alone. A cold camera is
+fine, and so is the odd bump or dropout: they are cut out (see below).
+
+How long to record, from simulated captures with a real D455's noise
+(`tools/capture_length.py`, 32 runs each):
+
+| Capture | White noise | Accel y walk measured | From a cold camera |
+|---|---|---|---|
+| 30 min | within 2 % | 34 % of runs | 0 % |
+| 1 h | within 2 % | 69 % | 47 % |
+| **3 h** | within 1 % | 100 % | 91 % |
+| 8 h | within 1 % | 100 % | 100 % |
+
+Otherwise you get an upper bound. The gyro and the quieter accelerometer axes only
+ever give a bound: their real walk is hidden under flicker noise even after 8 h.
 
 `--imu-only` keeps the file small. Any `C` or `F` records in the stream are
 skipped, so a capture with images also works.
@@ -107,9 +118,9 @@ $$
   without it warm-up drift is reported as a random walk.
 
 The fit uses τ from 0.1 s to a ninth of the capture. If the random walk does
-not clearly dominate by the end of that range, the capture was too short to
-measure it. The tool then reports the largest value the curve allows and marks
-it `UPPER BOUND` in the YAML.
+not make up more than half of the curve anywhere in that range, the capture was
+too short to measure it. The tool then reports the largest value the curve allows,
+with room for the scatter of a short capture, and marks it `UPPER BOUND` in the YAML.
 
 > **Values from before December 2026:** `*_random_walk` was
 > $\sigma_A(3\,s)\sqrt3/60$, which on white noise is just the noise density
@@ -121,6 +132,11 @@ it `UPPER BOUND` in the YAML.
 - **Disturbances.** A half-second window counts as disturbed above Tupi VINS's
   D455 stillness limits (0.02 rad/s, 0.1 m/s²) or at twice the capture's own
   median. It is cut out with 2 s on either side.
+- **Warm-up.** A camera that was just plugged in heats up and drags its biases
+  along. True IMU noise changes a bias as much early in a capture as late, so a
+  start that changes far more than the second half is warm-up, and is cut. In
+  simulation that is 25–75 minutes of a 3 h capture. Left in, it made a cold gyro's
+  random walk read ten times too high.
 - **Gaps** over 0.1 s. Shorter ones are integrated across.
 - **Pose changes.** The pieces between cuts are differenced separately and pooled,
   so a camera that settles at a new angle adds nothing to the curve.
@@ -137,9 +153,9 @@ OpenVINS's and Tupi VINS's D455 configs come from that recording.
 | | This fit: x, y, z | Published (axis mean) |
 |---|---|---|
 | Accel noise density | 8.7e-4, 8.3e-4, 9.1e-4 | 1.04e-3 |
-| Accel random walk | 2.6e-5, 7.5e-5, < 1.5e-5 | 4.1e-5 |
+| Accel random walk | 2.6e-5, 7.5e-5, < 1.6e-5 | 4.1e-5 |
 | Gyro noise density | 9.3e-5, 1.24e-4, 9.2e-5 | 1.03e-4 |
-| Gyro random walk | < 7.9e-7, < 1.0e-6, < 6.3e-7 | 1.1e-6 |
+| Gyro random walk | < 8.4e-7, < 1.1e-6, < 6.7e-7 | 1.1e-6 |
 
 - The axes differ by more than the usual quoted value suggests. This tool reports
   the worst one.
@@ -163,6 +179,8 @@ walk, and check that:
 4. Drift without a random walk is not reported as one.
 5. Bumps, pose changes, gaps, uneven sampling and a capture cut off mid-record
    leave the noise density within 10 %.
+6. An upper bound is above the true value, and flicker noise is not a random walk.
+7. A cold start is cut out, and a warm one loses nothing.
 
 ```bash
 pip install pytest

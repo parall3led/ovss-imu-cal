@@ -7,10 +7,10 @@ overlapping Allan deviation for each of 6 channels (3 gyro + 3 accel), fits nois
 density + random walk, and emits the four Kalibr noise values, alone or written
 into an existing `kalibr_imu_chain.yaml` (--chain).
 
-Expects a stationary IMU capture (camera on a tripod, no vibration). 30 min
-is the usual minimum. The random walk only shows at long averaging times, so
-2-3 hours is what it usually takes to measure it; a shorter capture gets an
-upper bound, marked as one.
+Expects a stationary IMU capture (camera on something solid, untouched). Record
+3 hours: half an hour measures the white noise, but the random walk only shows at
+long averaging times. Where a capture cannot measure it, the value is an upper
+bound and marked as one.
 """
 from __future__ import annotations
 
@@ -203,7 +203,9 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     if capture.bumps:
         _say(f"  {capture.bumps} disturbance(s) left out")
-    if capture.gaps or capture.bumps:
+    if capture.warmup:
+        _say(f"  first {capture.warmup / 60:.0f} min left out: the biases were still settling (warm-up)")
+    if capture.gaps or capture.bumps or capture.warmup:
         _say(f"  using {capture.used:.1f}s in {len(capture.pieces)} piece(s), longest {capture.longest:.1f}s")
     if capture.longest < args.min_seconds:
         _say(f"longest still stretch is {capture.longest:.1f}s — need ≥ {args.min_seconds:.1f}s for a usable fit")
