@@ -41,8 +41,8 @@ How long to record, from simulated captures with a real D455's noise
 
 | Capture | White noise | Accel y walk measured | From a cold camera |
 |---|---|---|---|
-| 30 min | within 1 % | 34 % of runs | 0 % |
-| 1 h | within 1 % | 69 % | 47 % |
+| 30 min | within 2 % | 34 % of runs | 0 % |
+| 1 h | within 2 % | 69 % | 47 % |
 | **3 h** | within 1 % | 100 % | 91 % |
 | 8 h | within 1 % | 100 % | 100 % |
 
