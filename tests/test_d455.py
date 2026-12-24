@@ -215,3 +215,64 @@ def test_chain_keeps_everything_else(tmp_path) -> None:
     assert all(line.startswith("  ") for line in after[4:8])
     base.write_text("imu0:\n")
     assert main([str(source), "--chain", str(base)]) == 4
+
+
+# --- what simulated D455 captures showed -------------------------------------
+
+import sys  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).parent.parent / "tools"))
+import capture_length  # noqa: E402
+
+
+def simulated_fits(seconds: float, axis: str, seeds: range):
+    for seed in seeds:
+        x = capture_length.imu_noise(np.random.default_rng(seed), capture_length.AXES[axis], seconds)
+        yield fit_noise_density(*overlapping_allan_deviation(x, capture_length.FS), duration=seconds)
+
+
+def test_an_upper_bound_is_above_the_truth() -> None:
+    # Accel y is mostly flicker, so an hour often cannot settle its walk. The old
+    # bound took the lowest point of a scattered curve at face value: 22 % too low.
+    truth = capture_length.AXES["accel y"][2]
+    fits = list(simulated_fits(3600.0, "accel y", range(40)))
+    bounds = [f.random_walk for f in fits if not f.random_walk_resolved]
+    assert len(bounds) >= 5
+    assert min(bounds) > truth
+
+
+def test_flicker_is_not_a_random_walk() -> None:
+    fits = list(simulated_fits(3600.0, "accel z", range(20)))
+    assert sum(f.random_walk_resolved for f in fits) <= 2
+
+
+def test_a_walk_is_not_lost_behind_later_drift() -> None:
+    tau = np.logspace(-1, 4, 80)
+    n, k, r = 8.7e-4, 2.6e-5, 6e-7  # the real accel x, but for its flicker
+    sigma = np.sqrt(n**2 / tau + k**2 * tau / 3 + r**2 * tau**2 / 2)
+    fit = fit_noise_density(tau, sigma, duration=36000.0)
+    assert fit.random_walk_resolved
+    assert fit.random_walk == pytest.approx(k, rel=1e-3)
+
+
+def test_a_cold_start_is_left_out() -> None:
+    for seed in range(4):
+        still = still_pieces(capture_length.capture(seed, 3.0, cold=True))
+        assert 30 * 60 < still.warmup < 75 * 60
+        assert still.starts[0] == pytest.approx(still.warmup, abs=0.1)
+        fit = fit_noise_density(
+            *pooled_allan_deviation([p[:, 0] for p in still.pieces], still.fs), duration=still.longest
+        )
+        # A cold gyro used to read as a walk of 3e-6, ten times the real one.
+        assert fit.random_walk < 2e-6
+
+
+def test_a_warm_camera_loses_nothing() -> None:
+    assert sum(still_pieces(capture_length.capture(seed, 3.0, cold=False)).warmup > 0 for seed in range(10)) <= 1
+
+
+def test_cli_reports_warm_up(tmp_path, capsys) -> None:
+    rows = capture_length.capture(1, 1.0, cold=True)
+    source = write(tmp_path / "cold.ovss", np.column_stack([rows, np.zeros(len(rows))]))
+    assert main([str(source)]) == 0
+    assert "still settling (warm-up)" in capsys.readouterr().err
