@@ -85,7 +85,7 @@ def _report_axes(fits: List[ImuNoiseEstimate]) -> None:
                 )
         short = [axis for axis, f in zip("xyz", axes) if not f.random_walk_resolved]
         if short:
-            _say(f"  {name} random walk not visible on {', '.join(short)}: upper bound only; record for longer")
+            _say(f"  {name} random walk not visible on {', '.join(short)}: upper bound only")
 
 
 def _use_reference(values: Dict[str, Value], name: str) -> None:
@@ -96,7 +96,7 @@ def _use_reference(values: Dict[str, Value], name: str) -> None:
         if v.bound:
             if ratio >= 1.0:
                 v.value, v.bound = known, False
-                v.note = f"{name} reference; this capture only shows it is below {ratio * known:.1e}"
+                v.note = f"from the {name} reference; this capture only shows that the walk itself is below {ratio * known:.1e}"
             continue
         _say(f"  {key}: {ratio:.2f} x the {name} reference")
         if not 1.0 / REFERENCE_RATIO < ratio < REFERENCE_RATIO:
