@@ -22,4 +22,6 @@ pytest -q                     # seconds, Python 3.10 to 3.12
 ## What counts as done
 - No real D455 capture has been through the whole tool yet. Say so until one has, then record it in the README.
 - End with what changed, which checks ran, and what was not tested.
-- Commits use the owner's git identity (parall3led), with no co-author trailers.
+- Commits are authored by the person you're working for, under their own GitHub account. Only Mark's go under parall3led.
+  Before your first commit, `gh api user --jq .login` shows whose session this is. Set `git config user.name` and `user.email` to match.
+  If you can't tell, ask. No co-author trailers.
